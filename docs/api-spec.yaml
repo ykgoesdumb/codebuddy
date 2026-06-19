@@ -1,0 +1,233 @@
+openapi: "3.0.0"
+info:
+  title: CodeBuddy Agent Tools API
+  version: "1.0.0"
+  description: >
+    Amazon Bedrock Agent 가 호출하는 Action Group 도구들의 OpenAPI 스키마.
+    Agent 생성 시 각 Action Group 에 이 스키마를 등록하면, Agent 가
+    operationId / parameters 를 보고 어떤 도구를 언제 호출할지 스스로 판단한다.
+    (PDF p.13 - OpenAPI 스키마로 Tool 추가)
+
+paths:
+
+  # =========================================================================
+  # Tool #1 : github_pr.py → PR 변경 코드 수집 + 보안 1차 스캔
+  # =========================================================================
+  /get_pr_changes:
+    post:
+      operationId: get_pr_changes
+      description: >
+        GitHub PR 의 변경 파일과 diff(patch)를 가져온다. 동시에 SQL Injection,
+        하드코딩 시크릿, 안전하지 않은 역직렬화 등 보안 취약점을 1차 탐지한다.
+        코드 리뷰를 시작할 때 가장 먼저 호출해야 한다.
+      parameters:
+        - name: owner
+          in: query
+          required: true
+          description: 저장소 소유자(organization 또는 user)
+          schema: { type: string }
+        - name: repo
+          in: query
+          required: true
+          description: 저장소 이름
+          schema: { type: string }
+        - name: pr_number
+          in: query
+          required: true
+          description: Pull Request 번호
+          schema: { type: integer }
+      responses:
+        "200":
+          description: 변경 파일 목록, patch, 보안 탐지 결과
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  files:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        filename: { type: string }
+                        status: { type: string }
+                        additions: { type: integer }
+                        deletions: { type: integer }
+                        patch: { type: string }
+                  security_findings:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        file: { type: string }
+                        rule_id: { type: string }
+                        severity: { type: string }
+                        issue: { type: string }
+                        recommendation: { type: string }
+                  stats:
+                    type: object
+
+  # =========================================================================
+  # Tool #2 : complexity.py → 순환 복잡도 측정
+  # =========================================================================
+  /measure_complexity:
+    post:
+      operationId: measure_complexity
+      description: >
+        주어진 소스 코드의 함수별 순환 복잡도(Cyclomatic Complexity)와
+        유지보수성 지수를 측정한다. 가장 복잡한 함수(hotspot)를 알려준다.
+      parameters:
+        - name: code
+          in: query
+          required: true
+          description: 복잡도를 측정할 소스 코드 전체 문자열
+          schema: { type: string }
+        - name: filename
+          in: query
+          required: false
+          description: 파일명(리포트 표기용)
+          schema: { type: string }
+      responses:
+        "200":
+          description: 함수별 복잡도와 요약
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  average_complexity: { type: number }
+                  max_complexity: { type: integer }
+                  hotspot: { type: string }
+                  functions:
+                    type: array
+                    items:
+                      type: object
+
+  # =========================================================================
+  # Tool #3 : testgen.py → pytest 단위 테스트 생성
+  # =========================================================================
+  /generate_tests:
+    post:
+      operationId: generate_tests
+      description: >
+        소스 코드의 public 함수/메서드를 분석해 pytest 형식의 단위 테스트
+        스켈레톤(정상 케이스 + 엣지 케이스)을 생성한다.
+      parameters:
+        - name: code
+          in: query
+          required: true
+          description: 테스트를 생성할 대상 소스 코드
+          schema: { type: string }
+        - name: module_name
+          in: query
+          required: false
+          description: import 할 모듈명(기본 app)
+          schema: { type: string }
+      responses:
+        "200":
+          description: 생성된 pytest 코드
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  test_filename: { type: string }
+                  function_count: { type: integer }
+                  pytest_code: { type: string }
+
+  # =========================================================================
+  # Tool #4 : refactor.py → 리팩토링/스타일/보안 개선 제안
+  # =========================================================================
+  /suggest_refactor:
+    post:
+      operationId: suggest_refactor
+      description: >
+        코드의 가독성/성능/스타일(PEP8) 문제와 보안 안티패턴을 탐지하고
+        개선안(함수 분할, 네이밍, 안전한 대체 코드 등)을 심각도별로 제안한다.
+      parameters:
+        - name: code
+          in: query
+          required: true
+          description: 리팩토링 분석 대상 소스 코드
+          schema: { type: string }
+        - name: filename
+          in: query
+          required: false
+          description: 파일명(리포트 표기용)
+          schema: { type: string }
+      responses:
+        "200":
+          description: 심각도별 리팩토링 제안 목록
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: { type: integer }
+                  by_severity: { type: object }
+                  suggestions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        severity: { type: string }
+                        line: { type: integer }
+                        category: { type: string }
+                        message: { type: string }
+                        suggested_code: { type: string }
+
+  # =========================================================================
+  # Tool #5 : slack_notify.py → 버그 발견 시 Slack 알림 카드 게시 (PDF p.12~13)
+  # =========================================================================
+  /create_slack_alert:
+    post:
+      operationId: create_slack_alert
+      description: >
+        코드 리뷰 중 추적이 필요한 버그나 보안 취약점을 발견했을 때, 팀 Slack
+        채널에 알림 카드를 게시한다. 심각도(High/Medium/Low)에 따라 강조 표시된다.
+        High 심각도(보안 취약점 등)를 발견하면 반드시 호출하라.
+      parameters:
+        - name: summary
+          in: query
+          required: true
+          description: '한 줄 요약 제목 (예: SQL Injection 취약점 발견)'
+          schema: { type: string }
+        - name: description
+          in: query
+          required: false
+          description: 문제에 대한 상세 설명
+          schema: { type: string }
+        - name: severity
+          in: query
+          required: false
+          description: 심각도
+          schema:
+            type: string
+            enum: [High, Medium, Low]
+        - name: file
+          in: query
+          required: false
+          description: 문제가 발견된 파일 경로
+          schema: { type: string }
+        - name: recommendation
+          in: query
+          required: false
+          description: 권장 조치/수정 방법
+          schema: { type: string }
+        - name: channel
+          in: query
+          required: false
+          description: 게시할 Slack 채널 (Bot 토큰 사용 시, 미지정 시 기본 채널)
+          schema: { type: string }
+      responses:
+        "200":
+          description: 게시 결과
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  channel: { type: string }
+                  ts: { type: string }
+                  via: { type: string }

@@ -1,0 +1,173 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  CodeBuddy (10장) - Amazon Bedrock Agent 기반 GitHub PR 자동 리뷰 시스템.
+  Orchestrator Lambda(Python 3.12) + API Gateway + IAM Role(Bedrock 호출 권한)을 생성한다.
+  AGENT_ID / GITHUB_TOKEN / SLACK_WEBHOOK_URL 등을 환경 변수로 주입한다.
+
+# ---------------------------------------------------------------------------
+# 배포 시 --parameter-overrides 로 주입하는 값들 (PDF p.4)
+#   aws cloudformation deploy --template-file template.yaml \
+#     --stack-name CodeBuddyStack \
+#     --parameter-overrides AgentId=... AliasId=... GitHubToken=... \
+#                           SlackWebhookUrl=... GitHubWebhookSecret=... \
+#     --capabilities CAPABILITY_IAM
+# ---------------------------------------------------------------------------
+Parameters:
+  AgentId:
+    Type: String
+    Description: Bedrock Agent ID
+
+  AliasId:
+    Type: String
+    Description: Bedrock Agent Alias ID
+
+  GitHubToken:
+    Type: String
+    NoEcho: true            # 콘솔/로그에 값이 노출되지 않도록 마스킹
+    Description: GitHub Personal Access Token (PR 댓글 등록용)
+
+  GitHubWebhookSecret:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: GitHub Webhook 서명 검증용 Secret
+
+  SlackWebhookUrl:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Slack Incoming Webhook URL (리뷰 완료 요약 알림 + Tool 폴백용)
+
+  SlackBotToken:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Slack Bot 토큰(xoxb-...). 채널 지정/스레드가 필요한 알림 Tool 용
+
+  SlackAlertChannel:
+    Type: String
+    Default: "#code-review"
+    Description: create_slack_alert Tool 의 기본 게시 채널
+
+Globals:
+  Function:
+    Runtime: python3.12       # PDF p.3 - Runtime: python3.12
+    Timeout: 300              # PDF p.3 - Agent 호출은 길 수 있으므로 5분
+    MemorySize: 1024          # PDF p.3 - MemorySize: 1024
+    Architectures:
+      - x86_64
+
+Resources:
+
+  # =========================================================================
+  # IAM Role : Lambda 실행 + Bedrock Agent 호출 권한
+  # =========================================================================
+  OrchestratorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: codebuddy-orchestrator-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # CloudWatch Logs 기록 권한 (PDF p.15 - 로그 확인)
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: codebuddy-bedrock-invoke
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Bedrock Agent 호출 권한 (invoke_agent)
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeAgent
+                Resource:
+                  - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:agent-alias/${AgentId}/${AliasId}"
+              # (Tool Lambda 가 모델을 직접 호출하는 경우 대비)
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource: "*"
+
+  # =========================================================================
+  # Orchestrator Lambda (API Gateway 진입점)
+  # =========================================================================
+  OrchestratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: codebuddy-orchestrator      # PDF p.3
+      Handler: orchestrator.handler             # orchestrator.py 의 handler()
+      CodeUri: ../lambda/                        # lambda/ 디렉토리 전체 패키징
+      Role: !GetAtt OrchestratorRole.Arn
+      Environment:
+        Variables:                               # PDF p.3 - Environment Variables
+          AGENT_ID: !Ref AgentId
+          ALIAS_ID: !Ref AliasId
+          GITHUB_TOKEN: !Ref GitHubToken
+          GITHUB_WEBHOOK_SECRET: !Ref GitHubWebhookSecret
+          SLACK_WEBHOOK_URL: !Ref SlackWebhookUrl
+      Events:
+        # API Gateway : POST /review (GitHub Webhook 수신 엔드포인트)
+        Webhook:
+          Type: Api
+          Properties:
+            RestApiId: !Ref CodeBuddyApi
+            Path: /review                        # PDF p.3 - PathPart: review
+            Method: POST
+
+  # =========================================================================
+  # Slack 알림 Tool Lambda (Bedrock Agent Action Group, PDF p.12~13)
+  #   Agent 가 버그/취약점 발견 시 create_slack_alert 로 호출한다.
+  # =========================================================================
+  SlackAlertFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: codebuddy-tool-slack-alert
+      Handler: tools/slack_notify.handler        # slack_notify.py 의 handler()
+      CodeUri: ../lambda/
+      Environment:
+        Variables:
+          SLACK_BOT_TOKEN: !Ref SlackBotToken
+          SLACK_WEBHOOK_URL: !Ref SlackWebhookUrl
+          SLACK_ALERT_CHANNEL: !Ref SlackAlertChannel
+
+  # Bedrock Agent 가 위 Tool Lambda 를 호출할 수 있도록 권한 부여
+  SlackAlertInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SlackAlertFunction
+      Action: lambda:InvokeFunction
+      Principal: bedrock.amazonaws.com
+      SourceArn: !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:agent/${AgentId}"
+
+  # =========================================================================
+  # API Gateway (REST API)
+  # =========================================================================
+  CodeBuddyApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: CodeBuddyAPI                         # PDF p.3 - Name: CodeBuddyAPI
+      StageName: prod
+      EndpointConfiguration:
+        Type: REGIONAL
+
+# ---------------------------------------------------------------------------
+# Outputs : 배포 후 GitHub Webhook 에 등록할 URL 등 (PDF p.4)
+# ---------------------------------------------------------------------------
+Outputs:
+  WebhookUrl:
+    Description: GitHub Webhook 의 Payload URL 에 등록할 엔드포인트
+    Value: !Sub "https://${CodeBuddyApi}.execute-api.${AWS::Region}.amazonaws.com/prod/review"
+
+  OrchestratorArn:
+    Description: Orchestrator Lambda ARN
+    Value: !GetAtt OrchestratorFunction.Arn
+
+  OrchestratorRoleArn:
+    Description: Lambda 실행 IAM Role ARN
+    Value: !GetAtt OrchestratorRole.Arn

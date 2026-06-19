@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# OMC / 도구 상태 파일 (로컬 전용)
+.omc/
+
+# OS
+.DS_Store
+
+# 빌드 산출물
+.aws-sam/
+*.zip
